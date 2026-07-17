@@ -514,22 +514,21 @@ void drawEyeStateThinking(uint8_t frame) {
 
 void drawEyeStateWaitAuth(uint8_t frame) {
   const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
-  if (frame % 2 == 0) {
-    fillPixelBlock(lx + 2, ey + 8, EYE_W - 4, 10, C_BLACK);
-    fillPixelBlock(lx + 6, ey + 22, EYE_W - 12, 12, C_BLACK);
-    fillPixelBlock(lx + 10, ey + 38, EYE_W - 20, 10, C_BLACK);
+  const bool expanded = (frame % 2 == 0);
+  const int16_t insetX = expanded ? 2 : 5;
+  const int16_t insetY = expanded ? 6 : 10;
+  const int16_t x1 = lx + insetX;
+  const int16_t x2 = lx + EYE_W - insetX;
+  const int16_t rx1 = rx + insetX;
+  const int16_t rx2 = rx + EYE_W - insetX;
+  const int16_t y1 = ey + insetY;
+  const int16_t y2 = ey + EYE_H - insetY;
 
-    fillPixelBlock(rx + 2, ey + 8, EYE_W - 4, 10, C_BLACK);
-    fillPixelBlock(rx + 6, ey + 22, EYE_W - 12, 12, C_BLACK);
-    fillPixelBlock(rx + 10, ey + 38, EYE_W - 20, 10, C_BLACK);
-  } else {
-    fillPixelBlock(lx + 4, ey + 10, EYE_W - 8, 8, C_BLACK);
-    fillPixelBlock(lx + 8, ey + 24, EYE_W - 16, 10, C_BLACK);
-    fillPixelBlock(lx + 12, ey + 40, EYE_W - 24, 8, C_BLACK);
-
-    fillPixelBlock(rx + 4, ey + 10, EYE_W - 8, 8, C_BLACK);
-    fillPixelBlock(rx + 8, ey + 24, EYE_W - 16, 10, C_BLACK);
-    fillPixelBlock(rx + 12, ey + 40, EYE_W - 24, 8, C_BLACK);
+  for (int8_t t = -3; t <= 3; t++) {
+    tft.drawLine(x1 + t, y1, x2 + t, y2, C_BLACK);
+    tft.drawLine(x2 + t, y1, x1 + t, y2, C_BLACK);
+    tft.drawLine(rx1 + t, y1, rx2 + t, y2, C_BLACK);
+    tft.drawLine(rx2 + t, y1, rx1 + t, y2, C_BLACK);
   }
 }
 
