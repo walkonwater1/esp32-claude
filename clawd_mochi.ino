@@ -21,6 +21,8 @@
 #include <SPI.h>
 #include <math.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
+#include <Preferences.h>
 #include <WebServer.h>
 
 // ── Pins ──────────────────────────────────────────────────────
@@ -33,8 +35,23 @@ Adafruit_ST7789 tft = Adafruit_ST7789(TFT_CS, TFT_DC, TFT_RST);
 
 // ── WiFi ──────────────────────────────────────────────────────
 const char* AP_SSID = "ClaWD-Mochi";
-const char* AP_PASS = "clawd1234";
+const char* SETUP_AP_SSID = "Clawd-Mochi-Setup";
+const unsigned long CONNECT_TIMEOUT_MS = 15000;
+const int WIFI_TX_POWER_DBM = 11;
 WebServer server(80);
+Preferences preferences;
+
+String cfgSSID;
+String cfgPass;
+bool inSetupMode = false;
+bool rebootPending = false;
+bool clearWifiPending = false;
+unsigned long pendingRestartAt = 0;
+
+#define MAX_SCAN_RESULTS 20
+String scanSSID[MAX_SCAN_RESULTS];
+int    scanRSSI[MAX_SCAN_RESULTS];
+uint8_t scanCount = 0;
 
 // ── Display ───────────────────────────────────────────────────
 #define DISP_W 240
@@ -58,10 +75,25 @@ uint16_t C_ORANGE, C_DARKBG, C_MUTED, C_GREEN;
 #define VIEW_CODE        2
 #define VIEW_DRAW        3
 
+#define AI_MODE_NONE          0
+#define AI_MODE_SESSION_START 1
+#define AI_MODE_THINKING      2
+#define AI_MODE_WAIT_AUTH     3
+#define AI_MODE_EXECUTING     4
+#define AI_MODE_DONE          5
+
 uint8_t  currentView  = VIEW_EYES_NORMAL;
 bool     busy         = false;
 bool     backlightOn  = true;
 uint8_t  animSpeed    = 1;   // 1=slow(default) 2=normal 3=fast
+uint8_t  aiMode       = AI_MODE_NONE;
+uint8_t  aiFrameIndex = 0;
+unsigned long aiLastFrameAt = 0;
+unsigned long aiLastStateAt = 0;
+unsigned long lastUserActivityAt = 0;
+
+const unsigned long AI_MODE_IDLE_TIMEOUT_MS = 10UL * 60UL * 1000UL;
+const unsigned long SCREEN_IDLE_TIMEOUT_MS = 60UL * 60UL * 1000UL;
 
 uint16_t animBgColor  = 0;   // background for eye/logo animations
 uint16_t drawBgColor  = 0;   // background for canvas
@@ -203,9 +235,122 @@ uint16_t hexToRgb565(String hex) {
   return tft.color565((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
 }
 
+String normalizeCommandId(String cmd) {
+  cmd.trim();
+  cmd.toLowerCase();
+
+  if (cmd == "ai-session-start" || cmd == "session-start") return "ai_session_start";
+  if (cmd == "ai-thinking" || cmd == "thinking") return "ai_thinking";
+  if (cmd == "ai-wait-auth" || cmd == "wait-auth") return "ai_wait_auth";
+  if (cmd == "ai-executing" || cmd == "executing") return "ai_executing";
+  if (cmd == "ai-done" || cmd == "done") return "ai_done";
+
+  return cmd;
+}
+
+bool loadConfig() {
+  preferences.begin("clawd", true);
+  cfgSSID = preferences.getString("ssid", "");
+  cfgPass = preferences.getString("pass", "");
+  preferences.end();
+  return cfgSSID.length() > 0;
+}
+
+void saveConfig(const String& ssid, const String& pass) {
+  preferences.begin("clawd", false);
+  preferences.putString("ssid", ssid);
+  preferences.putString("pass", pass);
+  preferences.end();
+  cfgSSID = ssid;
+  cfgPass = pass;
+}
+
+void clearConfig() {
+  preferences.begin("clawd", false);
+  preferences.clear();
+  preferences.end();
+  cfgSSID = "";
+  cfgPass = "";
+}
+
+void scanWiFi() {
+  scanCount = 0;
+  WiFi.mode(inSetupMode ? WIFI_AP_STA : WIFI_STA);
+  esp_wifi_set_max_tx_power(WIFI_TX_POWER_DBM * 4);
+  const int n = WiFi.scanNetworks();
+  for (int i = 0; i < n && scanCount < MAX_SCAN_RESULTS; i++) {
+    String ssid = WiFi.SSID(i);
+    if (ssid.length() == 0) continue;
+    bool dup = false;
+    for (uint8_t j = 0; j < scanCount; j++) {
+      if (scanSSID[j] == ssid) { dup = true; break; }
+    }
+    if (dup) continue;
+    scanSSID[scanCount] = ssid;
+    scanRSSI[scanCount] = WiFi.RSSI(i);
+    scanCount++;
+  }
+  WiFi.scanDelete();
+}
+
+bool tryConnectWiFi() {
+  if (cfgSSID.length() == 0) return false;
+
+  WiFi.mode(WIFI_STA);
+  esp_wifi_set_max_tx_power(WIFI_TX_POWER_DBM * 4);
+  WiFi.begin(cfgSSID.c_str(), cfgPass.c_str());
+  const unsigned long startAt = millis();
+  while (millis() - startAt < CONNECT_TIMEOUT_MS) {
+    if (WiFi.status() == WL_CONNECTED) return true;
+    delay(250);
+  }
+  return false;
+}
+
+void showSetupScreen() {
+  tft.fillScreen(C_DARKBG);
+  tft.fillRect(0, 0, DISP_W, 4, C_ORANGE);
+  tft.setTextColor(C_WHITE); tft.setTextSize(2);
+  tft.setCursor(12, 18); tft.print("WiFi Setup");
+  tft.setCursor(12, 42); tft.print("Portal");
+  tft.setTextSize(1); tft.setTextColor(C_MUTED);
+  tft.setCursor(12, 78);  tft.print("1. Connect hotspot");
+  tft.setCursor(12, 94);  tft.print("   Clawd-Mochi-Setup");
+  tft.setCursor(12, 116); tft.print("2. Open browser:");
+  tft.setTextSize(2); tft.setTextColor(C_ORANGE);
+  tft.setCursor(12, 132); tft.print("   192.168.4.1");
+  tft.setTextSize(1); tft.setTextColor(C_MUTED);
+  tft.setCursor(12, 158); tft.print("3. Use Chinese setup page");
+}
+
+void showConnectingScreen() {
+  tft.fillScreen(C_DARKBG);
+  tft.fillRect(0, 0, DISP_W, 4, C_ORANGE);
+  tft.setTextColor(C_WHITE); tft.setTextSize(2);
+  tft.setCursor(12, 28); tft.print("Connecting WiFi");
+  tft.setTextColor(C_ORANGE); tft.setTextSize(2);
+  tft.setCursor(12, 68); tft.print(cfgSSID);
+}
+
+void showConnectedScreen() {
+  tft.fillScreen(C_DARKBG);
+  tft.fillRect(0, 0, DISP_W, 4, C_ORANGE);
+  tft.setTextColor(C_WHITE); tft.setTextSize(2);
+  tft.setCursor(12, 18); tft.print("WiFi Connected");
+  tft.setTextColor(C_ORANGE); tft.setTextSize(3);
+  tft.setCursor(12, 56); tft.print(cfgSSID);
+  tft.setTextColor(C_WHITE); tft.setTextSize(2);
+  tft.setCursor(12, 112); tft.print(WiFi.localIP().toString());
+}
+
 void setBacklight(bool on) {
   backlightOn = on;
   digitalWrite(TFT_BLK, on ? HIGH : LOW);
+}
+
+void noteUserActivity(bool wakeScreen = true) {
+  lastUserActivityAt = millis();
+  if (wakeScreen && !backlightOn) setBacklight(true);
 }
 
 void initColours() {
@@ -287,6 +432,178 @@ void drawSquishEyes(bool closed = false) {
     tft.fillRect(lx, cy - 5, EYE_W, 10, C_BLACK);
     tft.fillRect(rx, cy - 5, EYE_W, 10, C_BLACK);
   }
+}
+
+void fillPixelBlock(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t col) {
+  tft.fillRect(x, y, w, h, col);
+}
+
+void clearAiEyeAreas() {
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  tft.fillRect(lx - 6, ey - 6, EYE_W + 24, EYE_H + 24, animBgColor);
+  tft.fillRect(rx - 6, ey - 6, EYE_W + 24, EYE_H + 24, animBgColor);
+}
+
+void drawAiStatusLabel(uint8_t mode) {
+  const char* label = "";
+  switch (mode) {
+    case AI_MODE_SESSION_START: label = "SESSION START"; break;
+    case AI_MODE_THINKING:      label = "THINKING"; break;
+    case AI_MODE_WAIT_AUTH:     label = "WAIT AUTH"; break;
+    case AI_MODE_EXECUTING:     label = "EXECUTING"; break;
+    case AI_MODE_DONE:          label = "DONE"; break;
+    default:                    label = ""; break;
+  }
+  tft.fillRect(0, DISP_H - 24, DISP_W, 24, animBgColor);
+  tft.setTextColor(C_BLACK);
+  tft.setTextSize(2);
+  const int16_t x = (DISP_W - (int16_t)strlen(label) * 12) / 2;
+  tft.setCursor(x < 0 ? 0 : x, DISP_H - 18);
+  tft.print(label);
+}
+
+void drawPixelEyeRect(int16_t x, int16_t y, int16_t w, int16_t h) {
+  fillPixelBlock(x, y, w, h, C_BLACK);
+}
+
+void drawEyeStateSessionStart(uint8_t frame) {
+  const int16_t offsets[] = {-16, 16, -16, 16, 0, 0, 0};
+  const bool blinks[]     = {false, false, false, false, true, false, true};
+  const uint8_t idx = frame % 7;
+  drawNormalEyes(offsets[idx], blinks[idx]);
+}
+
+void drawEyeStateThinking(uint8_t frame) {
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  const uint8_t idx = frame % 4;
+
+  if (idx == 0) {
+    fillPixelBlock(lx, ey + 6, EYE_W, 14, C_BLACK);
+    fillPixelBlock(lx + 8, ey + 22, EYE_W - 8, 14, C_BLACK);
+    fillPixelBlock(lx + 16, ey + 38, EYE_W - 16, 12, C_BLACK);
+
+    fillPixelBlock(rx + 16, ey + 6, EYE_W - 16, 12, C_BLACK);
+    fillPixelBlock(rx + 8, ey + 22, EYE_W - 8, 14, C_BLACK);
+    fillPixelBlock(rx, ey + 38, EYE_W, 14, C_BLACK);
+  } else if (idx == 1) {
+    fillPixelBlock(lx + 6, ey + 6, EYE_W - 6, 12, C_BLACK);
+    fillPixelBlock(lx, ey + 22, EYE_W, 14, C_BLACK);
+    fillPixelBlock(lx + 10, ey + 40, EYE_W - 10, 10, C_BLACK);
+
+    fillPixelBlock(rx + 10, ey + 6, EYE_W - 10, 10, C_BLACK);
+    fillPixelBlock(rx, ey + 22, EYE_W, 14, C_BLACK);
+    fillPixelBlock(rx + 6, ey + 40, EYE_W - 6, 12, C_BLACK);
+  } else if (idx == 2) {
+    fillPixelBlock(lx + 12, ey + 6, EYE_W - 12, 12, C_BLACK);
+    fillPixelBlock(lx + 4, ey + 22, EYE_W - 4, 14, C_BLACK);
+    fillPixelBlock(lx, ey + 40, EYE_W, 12, C_BLACK);
+
+    fillPixelBlock(rx, ey + 6, EYE_W, 12, C_BLACK);
+    fillPixelBlock(rx + 4, ey + 22, EYE_W - 4, 14, C_BLACK);
+    fillPixelBlock(rx + 12, ey + 40, EYE_W - 12, 12, C_BLACK);
+  } else {
+    fillPixelBlock(lx + 8, ey + 8, EYE_W - 8, 10, C_BLACK);
+    fillPixelBlock(lx, ey + 24, EYE_W, 14, C_BLACK);
+    fillPixelBlock(lx + 12, ey + 42, EYE_W - 12, 10, C_BLACK);
+
+    fillPixelBlock(rx + 12, ey + 8, EYE_W - 12, 10, C_BLACK);
+    fillPixelBlock(rx, ey + 24, EYE_W, 14, C_BLACK);
+    fillPixelBlock(rx + 8, ey + 42, EYE_W - 8, 10, C_BLACK);
+  }
+}
+
+void drawEyeStateWaitAuth(uint8_t frame) {
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  if (frame % 2 == 0) {
+    fillPixelBlock(lx + 2, ey + 8, EYE_W - 4, 10, C_BLACK);
+    fillPixelBlock(lx + 6, ey + 22, EYE_W - 12, 12, C_BLACK);
+    fillPixelBlock(lx + 10, ey + 38, EYE_W - 20, 10, C_BLACK);
+
+    fillPixelBlock(rx + 2, ey + 8, EYE_W - 4, 10, C_BLACK);
+    fillPixelBlock(rx + 6, ey + 22, EYE_W - 12, 12, C_BLACK);
+    fillPixelBlock(rx + 10, ey + 38, EYE_W - 20, 10, C_BLACK);
+  } else {
+    fillPixelBlock(lx + 4, ey + 10, EYE_W - 8, 8, C_BLACK);
+    fillPixelBlock(lx + 8, ey + 24, EYE_W - 16, 10, C_BLACK);
+    fillPixelBlock(lx + 12, ey + 40, EYE_W - 24, 8, C_BLACK);
+
+    fillPixelBlock(rx + 4, ey + 10, EYE_W - 8, 8, C_BLACK);
+    fillPixelBlock(rx + 8, ey + 24, EYE_W - 16, 10, C_BLACK);
+    fillPixelBlock(rx + 12, ey + 40, EYE_W - 24, 8, C_BLACK);
+  }
+}
+
+void drawEyeStateExecuting(uint8_t frame) {
+  const int16_t lx = eyeLX(0), rx = eyeRX(0), ey = eyeY();
+  const int16_t inset = (frame % 3) * 3;
+  const int16_t top = (frame % 2) * 4;
+  drawPixelEyeRect(lx + inset, ey + top, EYE_W - inset, EYE_H - top);
+  drawPixelEyeRect(rx, ey + top, EYE_W - inset, EYE_H - top);
+}
+
+void drawEyeStateDone(uint8_t frame) {
+  drawSquishEyes(frame % 2 == 1);
+}
+
+void drawAiModeStatic(uint8_t mode) {
+  tft.fillScreen(animBgColor);
+  drawAiStatusLabel(mode);
+}
+
+void drawAiFrame(uint8_t mode, uint8_t frame) {
+  clearAiEyeAreas();
+  if (mode == AI_MODE_SESSION_START) {
+    drawEyeStateSessionStart(frame);
+  } else if (mode == AI_MODE_THINKING) {
+    drawEyeStateThinking(frame);
+  } else if (mode == AI_MODE_WAIT_AUTH) {
+    drawEyeStateWaitAuth(frame);
+  } else if (mode == AI_MODE_EXECUTING) {
+    drawEyeStateExecuting(frame);
+  } else if (mode == AI_MODE_DONE) {
+    drawEyeStateDone(frame);
+  }
+  drawAiStatusLabel(mode);
+}
+
+uint8_t getAiFrameCount(uint8_t mode) {
+  switch (mode) {
+    case AI_MODE_SESSION_START: return 7;
+    case AI_MODE_THINKING:      return 8;
+    case AI_MODE_WAIT_AUTH:     return 2;
+    case AI_MODE_EXECUTING:     return 4;
+    case AI_MODE_DONE:          return 2;
+    default:                    return 0;
+  }
+}
+
+int getAiFrameDelayMs(uint8_t mode) {
+  switch (mode) {
+    case AI_MODE_SESSION_START: return speedMs(100);
+    case AI_MODE_THINKING:      return speedMs(140);
+    case AI_MODE_WAIT_AUTH:     return speedMs(260);
+    case AI_MODE_EXECUTING:     return speedMs(200);
+    case AI_MODE_DONE:          return speedMs(200);
+    default:                    return speedMs(200);
+  }
+}
+
+void clearAiMode() {
+  aiMode = AI_MODE_NONE;
+  aiFrameIndex = 0;
+  aiLastFrameAt = 0;
+  aiLastStateAt = 0;
+}
+
+void startAiMode(uint8_t mode) {
+  aiMode = mode;
+  aiFrameIndex = 0;
+  aiLastFrameAt = millis();
+  aiLastStateAt = aiLastFrameAt;
+  currentView = VIEW_EYES_NORMAL;
+  termMode = false;
+  drawAiModeStatic(mode);
+  drawAiFrame(mode, aiFrameIndex);
 }
 
 void drawCodeView() {
@@ -413,6 +730,7 @@ void termAddChar(char c) {
 // ═════════════════════════════════════════════════════════════
 
 void animNormalEyes() {
+  clearAiMode();
   busy = true;
   const int16_t offs[] = {-16, 16, -16, 16, 0};
   for (uint8_t i = 0; i < 5; i++) { drawNormalEyes(offs[i]); delay(speedMs(80)); }
@@ -424,6 +742,7 @@ void animNormalEyes() {
 }
 
 void animSquishEyes() {
+  clearAiMode();
   busy = true;
   for (uint8_t i = 0; i < 3; i++) {
     drawSquishEyes(false); delay(speedMs(160));
@@ -434,6 +753,7 @@ void animSquishEyes() {
 }
 
 void animLogoReveal() {
+  clearAiMode();
   busy = true;
   tft.fillScreen(animBgColor);
   for (uint16_t i = 0; i < LOGO_SEG_COUNT; i++) {
@@ -453,13 +773,149 @@ void animLogoReveal() {
 // ═════════════════════════════════════════════════════════════
 //  WEB PAGE
 // ═════════════════════════════════════════════════════════════
-const char INDEX_HTML[] PROGMEM = R"rawhtml(
+const char SETUP_HTML[] PROGMEM = R"rawhtml(
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>Clawd Mochi</title>
+<title>Clawd Mochi 配网</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{background:#17181c;color:#ece6dc;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+display:flex;justify-content:center;padding:18px}
+.wrap{width:100%;max-width:420px;display:flex;flex-direction:column;gap:14px}
+.card{background:#23252b;border:1px solid #3a3e46;border-radius:14px;padding:16px}
+.title{font-size:22px;font-weight:700}
+.sub{font-size:13px;color:#a7a29c;line-height:1.6;margin-top:6px}
+.sec{font-size:12px;color:#c96a3e;letter-spacing:1px}
+.list{display:flex;flex-direction:column;gap:8px}
+.wifi{display:flex;justify-content:space-between;gap:8px;padding:12px;border:1px solid #3a3e46;border-radius:10px;background:#1c1f24;cursor:pointer}
+.wifi.on{border-color:#c96a3e;background:#2a1d15}
+.ssid{font-size:14px;font-weight:600;word-break:break-all}
+.rssi{font-size:12px;color:#8f9aa6;white-space:nowrap}
+.lab{font-size:12px;color:#a7a29c;margin-bottom:6px}
+.in{width:100%;background:#111318;color:#f2eee8;border:1px solid #3a3e46;border-radius:10px;padding:12px;font-size:15px}
+.btn{border:none;border-radius:12px;background:#c96a3e;color:#fff;padding:13px 14px;font-size:15px;font-weight:700}
+.btn.alt{background:#343841}
+.row{display:flex;gap:10px}
+.tip{font-size:12px;color:#8f9aa6;line-height:1.6}
+.msg{font-size:13px;line-height:1.5;min-height:20px}
+.ok{color:#61c98d}.err{color:#ff8b7a}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="title">Clawd Mochi 配网页面</div>
+    <div class="sub">请选择家里/公司的2.4G频段WiFi，输入密码后保存，设备会自动重启并接入同一局域网。</div>
+  </div>
+
+  <div class="card">
+    <div class="sec">附近 WiFi</div>
+    <div class="sub" style="margin:8px 0 12px">如果没有看到目标网络，可以点“重新扫描”。</div>
+    <div class="list" id="wifiList"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn alt" style="flex:1" onclick="loadScan()">重新扫描</button>
+      <button class="btn alt" style="flex:1" onclick="resetConfig()">清除配置</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="lab">WiFi 名称</div>
+    <input class="in" id="ssid" placeholder="请输入 WiFi 名称" autocomplete="off">
+    <div class="lab" style="margin-top:12px">WiFi 密码</div>
+    <input class="in" id="pass" type="password" placeholder="请输入 WiFi 密码" autocomplete="off">
+    <div class="tip" style="margin-top:10px">开放网络可以留空密码。保存后设备大约会在 5 到 15 秒内重启。</div>
+    <button class="btn" style="width:100%;margin-top:14px" id="saveBtn" onclick="saveWifi()">保存并重启</button>
+    <div class="msg" id="msg" style="margin-top:10px"></div>
+  </div>
+</div>
+
+<script>
+let selected = '';
+
+function setMsg(text, ok=false) {
+  const el = document.getElementById('msg');
+  el.textContent = text;
+  el.className = 'msg ' + (ok ? 'ok' : 'err');
+}
+
+function pickWifi(ssid, el) {
+  selected = ssid;
+  document.getElementById('ssid').value = ssid;
+  document.querySelectorAll('.wifi').forEach(x => x.classList.remove('on'));
+  el.classList.add('on');
+}
+
+async function loadScan() {
+  const list = document.getElementById('wifiList');
+  list.innerHTML = '<div class="tip">扫描中...</div>';
+  try {
+    const r = await fetch('/scan');
+    const data = await r.json();
+    if (!Array.isArray(data) || data.length === 0) {
+      list.innerHTML = '<div class="tip">没有扫描到可用网络，请靠近路由器后重试。</div>';
+      return;
+    }
+    list.innerHTML = '';
+    data.forEach(item => {
+      const el = document.createElement('div');
+      el.className = 'wifi';
+      el.innerHTML = '<div class="ssid"></div><div class="rssi"></div>';
+      el.querySelector('.ssid').textContent = item.ssid;
+      el.querySelector('.rssi').textContent = item.rssi + ' dBm';
+      el.onclick = () => pickWifi(item.ssid, el);
+      list.appendChild(el);
+    });
+  } catch (e) {
+    list.innerHTML = '<div class="tip">扫描失败，请刷新页面重试。</div>';
+  }
+}
+
+async function saveWifi() {
+  const ssid = document.getElementById('ssid').value.trim();
+  const pass = document.getElementById('pass').value;
+  if (!ssid) {
+    setMsg('请先输入 WiFi 名称');
+    return;
+  }
+  const btn = document.getElementById('saveBtn');
+  btn.disabled = true;
+  btn.textContent = '保存中...';
+  setMsg('');
+  try {
+    const r = await fetch('/save?ssid=' + encodeURIComponent(ssid) + '&pass=' + encodeURIComponent(pass));
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || 'save failed');
+    setMsg('保存成功，设备正在重启，请等待后连接新地址。', true);
+  } catch (e) {
+    setMsg('保存失败：' + (e.message || '未知错误'));
+    btn.disabled = false;
+    btn.textContent = '保存并重启';
+  }
+}
+
+async function resetConfig() {
+  try {
+    await fetch('/wifi/reset', {method:'POST'});
+    setMsg('配置已清除，设备即将重启。', true);
+  } catch (e) {
+    setMsg('清除失败');
+  }
+}
+</script>
+</body>
+</html>
+)rawhtml";
+
+const char INDEX_HTML[] PROGMEM = R"rawhtml(
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Clawd Mochi 控制台</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 body{background:#1c1c20;font-family:'Courier New',monospace;color:#e8e4dc;
@@ -562,66 +1018,101 @@ canvas{width:100%;border-radius:8px;border:1.5px solid #38343a;
 
 <div class="hdr">
   <span class="mascot">&#x2590;&#x259B;&#x2588;&#x2588;&#x2588;&#x259C;&#x258C;<br>&#x259C;&#x2588;&#x2588;&#x2588;&#x2588;&#x2588;&#x259B;<br>&#x2598;&#x2598;&nbsp;&#x259D;&#x259D;</span>
-  <div class="sitename">CLAWD &middot; MOCHI &middot; CONTROLLER</div>
+  <div class="sitename">CLAWD &middot; MOCHI &middot; 控制台</div>
 </div>
 
 <div class="busy" id="busy"><div class="busy-i"></div></div>
 
-<div class="sec">// controls</div>
+<div class="sec">// 屏幕控制</div>
 <div class="ctrl">
-  <button class="cbtn on" id="blBtn" onclick="toggleBL()">&#9728; display on</button>
+  <button class="cbtn on" id="blBtn" onclick="toggleBL()">&#9728; 屏幕开启</button>
 </div>
 
-<div class="sec">// views</div>
+<div class="sec">// 系统</div>
+<div class="ctrl">
+  <button class="cbtn" onclick="openWifiPage()">WiFi 配置</button>
+  <button class="cbtn" onclick="rebootDevice()">重启设备</button>
+</div>
+
+<div class="sec">// 基础表情</div>
 <div class="vgrid">
   <button class="vbtn active" data-v="0" onclick="setView(0)">
     <span class="ic">&#9632; &#9632;</span>
-    <span class="nm">Normal eyes</span>
-    <span class="ht">wiggle + blink</span>
+    <span class="nm">普通眼</span>
+    <span class="ht">晃动 + 眨眼</span>
   </button>
   <button class="vbtn" data-v="1" onclick="setView(1)">
     <span class="ic">&gt; &lt;</span>
-    <span class="nm">Squish eyes</span>
-    <span class="ht">open / close</span>
+    <span class="nm">挤压眼</span>
+    <span class="ht">张开 / 闭合</span>
   </button>
   <button class="vbtn" data-v="2" onclick="setView(2)">
     <span class="ic">{ }</span>
-    <span class="nm">Claude Code</span>
-    <span class="ht">opens terminal</span>
+    <span class="nm">代码模式</span>
+    <span class="ht">打开终端</span>
   </button>
   <button class="vbtn" data-v="3" onclick="toggleCanvas()">
     <span class="ic">&#11035;</span>
-    <span class="nm">Canvas</span>
-    <span class="ht">draw on display</span>
+    <span class="nm">画板</span>
+    <span class="ht">在屏幕上绘制</span>
   </button>
 </div>
 
-<div class="sec">// speed</div>
+<div class="sec">// AI 表情</div>
+<div class="vgrid">
+  <button class="vbtn" onclick="setFace('ai_session_start')">
+    <span class="ic">&#9654;</span>
+    <span class="nm">会话开始</span>
+    <span class="ht">ai_session_start</span>
+  </button>
+  <button class="vbtn" onclick="setFace('ai_thinking')">
+    <span class="ic">&#9681;</span>
+    <span class="nm">思考中</span>
+    <span class="ht">ai_thinking</span>
+  </button>
+  <button class="vbtn" onclick="setFace('ai_wait_auth')">
+    <span class="ic">?</span>
+    <span class="nm">等待授权</span>
+    <span class="ht">ai_wait_auth</span>
+  </button>
+  <button class="vbtn" onclick="setFace('ai_executing')">
+    <span class="ic">&#9881;</span>
+    <span class="nm">执行中</span>
+    <span class="ht">ai_executing</span>
+  </button>
+  <button class="vbtn" onclick="setFace('ai_done')">
+    <span class="ic">&#10003;</span>
+    <span class="nm">完成</span>
+    <span class="ht">ai_done</span>
+  </button>
+</div>
+
+<div class="sec">// 动画速度</div>
 <div class="speed-row">
-  <span class="sl">slow</span>
+  <span class="sl">慢</span>
   <input type="range" id="spd" min="1" max="3" value="1" step="1" oninput="setSpeed(this.value)">
-  <span class="sv" id="spdV">slow</span>
+  <span class="sv" id="spdV">慢</span>
 </div>
 
 <div class="ctrl">
   <div class="ci" style="flex:1;display:flex;flex-direction:column;gap:4px;align-items:stretch">
-    <span class="cl" style="font-size:10px;color:#8a8278;letter-spacing:1px;font-weight:bold;text-align:center">BACKGROUND</span>
+    <span class="cl" style="font-size:10px;color:#8a8278;letter-spacing:1px;font-weight:bold;text-align:center">背景颜色</span>
     <input type="color" class="cs" id="bgCol" value="#aa4818" oninput="onBgChange(this.value)">
   </div>
   <div class="ci" style="flex:1;display:flex;flex-direction:column;gap:4px;align-items:stretch">
-    <span class="cl" style="font-size:10px;color:#8a8278;letter-spacing:1px;font-weight:bold;text-align:center">PEN COLOR</span>
+    <span class="cl" style="font-size:10px;color:#8a8278;letter-spacing:1px;font-weight:bold;text-align:center">画笔颜色</span>
     <input type="color" class="cs" id="penCol" value="#000000">
   </div>
 </div>
 
-<div class="sec">// terminal</div>
+<div class="sec">// 终端</div>
 <div class="twrap" id="twrap">
   <div class="thdr">
     <span class="tttl">&#9658; clawd:~$</span>
-    <button class="tx" onclick="closeTerm()">&#x2715; exit terminal</button>
+    <button class="tx" onclick="closeTerm()">&#x2715; 退出终端</button>
   </div>
   <div class="trow">
-    <input class="tin" id="tin" type="text" placeholder="type here..."
+    <input class="tin" id="tin" type="text" placeholder="在这里输入..."
            autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
     <button class="tgo" onclick="termEnter()">&#8629;</button>
   </div>
@@ -629,8 +1120,8 @@ canvas{width:100%;border-radius:8px;border:1.5px solid #38343a;
 
 <div class="cwrap" id="cwrap">
   <div class="dacts">
-    <button class="db hi" onclick="clearAll()">&#11035; clear</button>
-    <button class="db" style="border-color:#28b878;color:#28b878" onclick="toggleCanvas()">&#10003; done</button>
+    <button class="db hi" onclick="clearAll()">&#11035; 清空</button>
+    <button class="db" style="border-color:#28b878;color:#28b878" onclick="toggleCanvas()">&#10003; 完成</button>
   </div>
   <canvas id="cvs" width="240" height="240"></canvas>
 </div>
@@ -647,7 +1138,7 @@ let drawing     = false;
 let lastX = 0, lastY = 0;
 let tt;
 
-const spdLabels = ['','slow','normal','fast'];
+const spdLabels = ['','慢','正常','快'];
 
 // ── Toast ──────────────────────────────────────────────────────
 function toast(msg, ok=true) {
@@ -677,7 +1168,7 @@ function setBusy(b) {
 // ── HTTP ────────────────────────────────────────────────────────
 async function req(path) {
   try { const r = await fetch(path); return r.ok; }
-  catch(e) { toast('no connection', false); return false; }
+  catch(e) { toast('连接失败', false); return false; }
 }
 
 async function waitNotBusy() {
@@ -724,12 +1215,33 @@ async function setView(v) {
     document.querySelectorAll('.vbtn,.lbtn').forEach(b => b.disabled = true);
     const cvb = document.getElementById('cvBtn'); if (cvb) cvb.disabled = true;
     document.getElementById('tin').focus();
-    toast('terminal open');
+    toast('终端已打开');
     return;
   }
   setBusy(true);
   await waitNotBusy();
   setBusy(false);
+}
+
+async function setFace(name) {
+  if (isBusy) return;
+  if (!await req('/cmd?k=' + encodeURIComponent(name))) return;
+  activeView = 0;
+  termOpen = false;
+  canvasOpen = false;
+  document.getElementById('twrap').classList.remove('open');
+  document.getElementById('cwrap').classList.remove('open');
+  document.querySelectorAll('.vbtn').forEach(b =>
+    b.classList.toggle('active', parseInt(b.dataset.v) === 0));
+  setBusy(false);
+  const labels = {
+    ai_session_start: '会话开始',
+    ai_thinking: '思考中',
+    ai_wait_auth: '等待授权',
+    ai_executing: '执行中',
+    ai_done: '完成'
+  };
+  toast(labels[name] || name);
 }
 
 // ── Logo animations (kept for startup, not exposed in UI) ──────
@@ -739,9 +1251,20 @@ async function toggleBL() {
   blOn = !blOn;
   await req('/backlight?on=' + (blOn ? 1 : 0));
   const b = document.getElementById('blBtn');
-  b.textContent = blOn ? '\u2600 display on' : '\u25cb display off';
+  b.textContent = blOn ? '\u2600 屏幕开启' : '\u25cb 屏幕关闭';
   b.classList.toggle('on', blOn);
   b.classList.toggle('dim', !blOn);
+}
+
+function openWifiPage() {
+  window.location.href = '/wifi';
+}
+
+async function rebootDevice() {
+  if (!confirm('确认要重启设备吗？')) return;
+  const ok = await req('/reboot');
+  if (ok) toast('设备正在重启');
+  else toast('重启失败', false);
 }
 
 // ── Canvas toggle ───────────────────────────────────────────────
@@ -749,7 +1272,7 @@ async function toggleCanvas() {
   canvasOpen = !canvasOpen;
   document.getElementById('cwrap').classList.toggle('open', canvasOpen);
   const b = document.getElementById('cvBtn');
-  if (b) { b.classList.toggle('on', canvasOpen); b.textContent = canvasOpen ? '\u2b1b canvas on' : '\u2b1b canvas'; }
+  if (b) { b.classList.toggle('on', canvasOpen); b.textContent = canvasOpen ? '\u2b1b 画板开启' : '\u2b1b 画板'; }
   // highlight the canvas vbtn (data-v=3) in the grid
   document.querySelectorAll('.vbtn').forEach(btn =>
     btn.classList.toggle('active', canvasOpen && parseInt(btn.dataset.v) === 3));
@@ -760,10 +1283,10 @@ async function toggleCanvas() {
     await req('/draw/clear?bg=' + encodeURIComponent(bg));
     // lock all other buttons
     document.querySelectorAll('.vbtn,.lbtn').forEach(b => b.disabled = true);
-    toast('canvas active');
+    toast('画板已开启');
   } else {
     setBusy(false);   // re-evaluate locks
-    toast('canvas off');
+    toast('画板已关闭');
   }
 }
 
@@ -791,7 +1314,7 @@ async function closeTerm() {
   termOpen = false;
   document.getElementById('twrap').classList.remove('open');
   setBusy(false);
-  toast('terminal closed');
+  toast('终端已关闭');
 }
 
 // ── Canvas drawing — send full stroke on finger lift ────────────
@@ -852,7 +1375,7 @@ async function clearAll() {
   const bg = document.getElementById('bgCol').value;
   redrawCanvas(bg);
   await req('/draw/clear?bg=' + encodeURIComponent(bg));
-  toast('cleared');
+  toast('已清空');
 }
 
 // Init: sync speed and backlight from ESP32, reset bg to default
@@ -868,7 +1391,7 @@ async function clearAll() {
     if (j.bl === false) {
       blOn = false;
       const b = document.getElementById('blBtn');
-      b.textContent = '\u25cb display off';
+      b.textContent = '\u25cb 屏幕关闭';
       b.classList.remove('on'); b.classList.add('dim');
     }
   } catch(e) {}
@@ -888,35 +1411,112 @@ async function clearAll() {
 void routeRoot() {
   server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   server.sendHeader("Pragma", "no-cache");
+  if (inSetupMode) {
+    server.send_P(200, "text/html", SETUP_HTML);
+    return;
+  }
   server.send_P(200, "text/html", INDEX_HTML);
 }
 
+void routeWifiPage() {
+  server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  server.sendHeader("Pragma", "no-cache");
+  server.send_P(200, "text/html", SETUP_HTML);
+}
+
+void routeScan() {
+  scanWiFi();
+  String json = "[";
+  for (uint8_t i = 0; i < scanCount; i++) {
+    if (i > 0) json += ",";
+    json += "{\"ssid\":\"";
+    json += scanSSID[i];
+    json += "\",\"rssi\":";
+    json += scanRSSI[i];
+    json += "}";
+  }
+  json += "]";
+  server.send(200, "application/json", json);
+}
+
+void routeSaveWifi() {
+  noteUserActivity();
+  const String ssid = server.arg("ssid");
+  const String pass = server.arg("pass");
+  if (ssid.length() == 0) {
+    server.send(400, "application/json", "{\"ok\":0,\"error\":\"missing ssid\"}");
+    return;
+  }
+
+  saveConfig(ssid, pass);
+  server.send(200, "application/json", "{\"ok\":1}");
+  rebootPending = true;
+  clearWifiPending = false;
+  pendingRestartAt = millis() + 800;
+}
+
+void routeWifiReset() {
+  noteUserActivity();
+  server.send(200, "application/json", "{\"ok\":1}");
+  rebootPending = true;
+  clearWifiPending = true;
+  pendingRestartAt = millis() + 800;
+}
+
+void routeReboot() {
+  noteUserActivity();
+  server.send(200, "application/json", "{\"ok\":1}");
+  rebootPending = true;
+  clearWifiPending = false;
+  pendingRestartAt = millis() + 800;
+}
+
 void routeCmd() {
+  noteUserActivity();
   if (!server.hasArg("k") || server.arg("k").isEmpty()) {
     server.send(400, "application/json", "{\"e\":1}"); return;
   }
-  const char c = server.arg("k")[0];
+  const String raw = server.arg("k");
+  const String cmd = normalizeCommandId(raw);
+  const char c = cmd[0];
 
   if (termMode) {
     if (c == 'q') { termMode = false; drawCodeView(); }
     server.send(200, "application/json", "{\"ok\":1}"); return;
   }
 
-  server.send(200, "application/json", "{\"ok\":1}");
-  switch (c) {
-    case 'w': currentView = VIEW_EYES_NORMAL; animNormalEyes(); break;
-    case 's': currentView = VIEW_EYES_SQUISH; animSquishEyes(); break;
-    case 'd':
-      currentView = VIEW_CODE; drawCodeView();
-      termMode = true; termClear(); termFullRedraw(); break;
-    case 'a':
-      currentView = VIEW_EYES_NORMAL;
-      animLogoReveal();
-      break;
+  if (cmd.length() == 1) {
+    server.send(200, "application/json", "{\"ok\":1}");
+    switch (c) {
+      case 'w': currentView = VIEW_EYES_NORMAL; animNormalEyes(); break;
+      case 's': currentView = VIEW_EYES_SQUISH; animSquishEyes(); break;
+      case 'd':
+        clearAiMode();
+        currentView = VIEW_CODE; drawCodeView();
+        termMode = true; termClear(); termFullRedraw(); break;
+      case 'a':
+        currentView = VIEW_EYES_NORMAL;
+        animLogoReveal();
+        break;
+    }
+    return;
   }
+
+  if (cmd == "ai_session_start") startAiMode(AI_MODE_SESSION_START);
+  else if (cmd == "ai_thinking") startAiMode(AI_MODE_THINKING);
+  else if (cmd == "ai_wait_auth") startAiMode(AI_MODE_WAIT_AUTH);
+  else if (cmd == "ai_executing") startAiMode(AI_MODE_EXECUTING);
+  else if (cmd == "ai_done") startAiMode(AI_MODE_DONE);
+  else {
+    server.send(404, "application/json", "{\"ok\":0,\"error\":\"unknown command\"}");
+    return;
+  }
+
+  server.send(200, "application/json", "{\"ok\":1}");
 }
 
 void routeChar() {
+  noteUserActivity();
   if (!termMode) { server.send(200, "application/json", "{\"ok\":1}"); return; }
   const String val = server.arg("c");
   if (val.length() > 0) termAddChar(val[0]);
@@ -924,18 +1524,27 @@ void routeChar() {
 }
 
 void routeSpeed() {
+  noteUserActivity();
   if (server.hasArg("v")) animSpeed = constrain(server.arg("v").toInt(), 1, 3);
   server.send(200, "application/json", "{\"ok\":1}");
 }
 
 // /redraw?bg=hex — set animBg and immediately redraw current view
 void routeRedraw() {
+  noteUserActivity();
   if (server.hasArg("bg")) {
     animBgColor = hexToRgb565(server.arg("bg"));
     drawBgColor = animBgColor;
   }
   switch (currentView) {
-    case VIEW_EYES_NORMAL: drawNormalEyes(); break;
+    case VIEW_EYES_NORMAL:
+      if (aiMode != AI_MODE_NONE) {
+        drawAiModeStatic(aiMode);
+        drawAiFrame(aiMode, aiFrameIndex);
+      } else {
+        drawNormalEyes();
+      }
+      break;
     case VIEW_EYES_SQUISH: drawSquishEyes(); break;
     case VIEW_CODE:        drawCodeView();   break;
     case VIEW_DRAW:        tft.fillScreen(drawBgColor); break;
@@ -944,26 +1553,31 @@ void routeRedraw() {
 }
 
 void routeCanvas() {
+  noteUserActivity();
   const bool on = server.hasArg("on") && server.arg("on") == "1";
-  if (on) { currentView = VIEW_DRAW; tft.fillScreen(drawBgColor); }
+  if (on) { clearAiMode(); currentView = VIEW_DRAW; tft.fillScreen(drawBgColor); }
   server.send(200, "application/json", "{\"ok\":1}");
 }
 
 void routeDrawClear() {
+  noteUserActivity();
   const String bg = server.hasArg("bg") ? server.arg("bg") : "#aa4818";
   drawBgColor = hexToRgb565(bg);
   animBgColor = drawBgColor;  // keep in sync
+  clearAiMode();
   currentView = VIEW_DRAW; termMode = false;
   tft.fillScreen(drawBgColor);
   server.send(200, "application/json", "{\"ok\":1}");
 }
 
 void routeDrawStroke() {
+  noteUserActivity();
   if (!server.hasArg("pts") || !server.hasArg("pen")) {
     server.send(200, "application/json", "{\"ok\":1}"); return;
   }
   const uint16_t color = hexToRgb565(server.arg("pen"));
   const String   data  = server.arg("pts");
+  clearAiMode();
   currentView = VIEW_DRAW;
 
   struct Pt { int16_t x, y; };
@@ -992,6 +1606,7 @@ void routeDrawStroke() {
 }
 
 void routeBacklight() {
+  noteUserActivity(false);
   setBacklight(server.hasArg("on") && server.arg("on") == "1");
   server.send(200, "application/json", "{\"ok\":1}");
 }
@@ -1012,6 +1627,18 @@ void routeState() {
   j += ",\"term\":";   j += termMode    ? "true" : "false";
   j += ",\"bl\":";     j += backlightOn ? "true" : "false";
   j += ",\"speed\":";  j += animSpeed;
+  j += ",\"setup\":";  j += inSetupMode ? "true" : "false";
+  j += ",\"ai_mode\":"; j += aiMode;
+  j += ",\"ai_mode_name\":\"";
+  switch (aiMode) {
+    case AI_MODE_SESSION_START: j += "ai_session_start"; break;
+    case AI_MODE_THINKING:      j += "ai_thinking"; break;
+    case AI_MODE_WAIT_AUTH:     j += "ai_wait_auth"; break;
+    case AI_MODE_EXECUTING:     j += "ai_executing"; break;
+    case AI_MODE_DONE:          j += "ai_done"; break;
+    default:                    j += "none"; break;
+  }
+  j += "\"";
   j += "}";
   server.send(200, "application/json", j);
 }
@@ -1024,6 +1651,7 @@ void routeNotFound() { server.send(404, "text/plain", "not found"); }
 
 void setup() {
   Serial.begin(115200);
+  delay(100);
 
   pinMode(TFT_BLK, OUTPUT);
   setBacklight(true);
@@ -1033,6 +1661,7 @@ void setup() {
   tft.setSPISpeed(40000000);
   tft.setRotation(1);
   initColours();
+  lastUserActivityAt = millis();
 
   // ── Boot splash ────────────────────────────────────────────
   tft.fillScreen(animBgColor);
@@ -1044,26 +1673,36 @@ void setup() {
   // ── Logo shown once at startup ─────────────────────────────
   animLogoReveal();
 
-  // ── Start WiFi ─────────────────────────────────────────────
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
+  const bool hasConfig = loadConfig();
+  if (hasConfig) {
+    showConnectingScreen();
+    if (tryConnectWiFi()) {
+      inSetupMode = false;
+      showConnectedScreen();
+      delay(1000);
+    } else {
+      inSetupMode = true;
+    }
+  } else {
+    inSetupMode = true;
+  }
 
-  // ── WiFi info screen (stays until first web request) ───────
-  tft.fillScreen(C_DARKBG);
-  tft.fillRect(0, 0, DISP_W, 4, C_ORANGE);
-  tft.setTextColor(C_WHITE);  tft.setTextSize(2);
-  tft.setCursor(12, 16);  tft.print("WiFi: ClaWD-Mochi");
-  tft.setTextColor(C_MUTED);  tft.setTextSize(1);
-  tft.setCursor(12, 44);  tft.print("password: clawd1234");
-  tft.setTextColor(C_WHITE);  tft.setTextSize(2);
-  tft.setCursor(12, 68);  tft.print("Open browser:");
-  tft.setTextColor(C_ORANGE); tft.setTextSize(2);
-  tft.setCursor(12, 94);  tft.print("192.168.4.1");
-  tft.setTextColor(C_MUTED);  tft.setTextSize(1);
-  tft.setCursor(12, 124); tft.print("press any button to start");
+  if (inSetupMode) {
+    WiFi.disconnect(true, true);
+    delay(200);
+    WiFi.mode(WIFI_AP_STA);
+    esp_wifi_set_max_tx_power(WIFI_TX_POWER_DBM * 4);
+    WiFi.softAP(SETUP_AP_SSID);
+    showSetupScreen();
+  }
 
   // ── Register routes ────────────────────────────────────────
   server.on("/",            HTTP_GET, routeRoot);
+  server.on("/wifi",        HTTP_GET, routeWifiPage);
+  server.on("/scan",        HTTP_GET, routeScan);
+  server.on("/save",        HTTP_GET, routeSaveWifi);
+  server.on("/wifi/reset",  HTTP_POST, routeWifiReset);
+  server.on("/reboot",      HTTP_GET, routeReboot);
   server.on("/cmd",         HTTP_GET, routeCmd);
   server.on("/char",        HTTP_GET, routeChar);
   server.on("/speed",       HTTP_GET, routeSpeed);
@@ -1076,12 +1715,42 @@ void setup() {
   server.onNotFound(routeNotFound);
   server.begin();
 
-  // WiFi info stays on screen — first button press triggers setView/cmd
-  // which will replace it with the correct view
+  if (!inSetupMode) {
+    drawNormalEyes();
+  }
 }
 
 // ═════════════════════════════════════════════════════════════
 //  LOOP
 // ═════════════════════════════════════════════════════════════
 
-void loop() { server.handleClient(); }
+void loop() {
+  server.handleClient();
+
+  if (rebootPending && millis() >= pendingRestartAt) {
+    if (clearWifiPending) clearConfig();
+    delay(100);
+    ESP.restart();
+  }
+
+  const unsigned long now = millis();
+  if (backlightOn && now - lastUserActivityAt >= SCREEN_IDLE_TIMEOUT_MS) {
+    setBacklight(false);
+  }
+
+  if (currentView == VIEW_EYES_NORMAL && aiMode != AI_MODE_NONE && !busy) {
+    if (now - aiLastStateAt >= AI_MODE_IDLE_TIMEOUT_MS) {
+      clearAiMode();
+      drawNormalEyes();
+      return;
+    }
+    if (now - aiLastFrameAt >= (unsigned long)getAiFrameDelayMs(aiMode)) {
+      const uint8_t frameCount = getAiFrameCount(aiMode);
+      if (frameCount > 0) {
+        aiFrameIndex = (aiFrameIndex + 1) % frameCount;
+        aiLastFrameAt = now;
+        drawAiFrame(aiMode, aiFrameIndex);
+      }
+    }
+  }
+}
