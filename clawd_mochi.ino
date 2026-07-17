@@ -1097,7 +1097,7 @@ canvas{width:100%;border-radius:8px;border:1.5px solid #38343a;
 <div class="ctrl">
   <div class="ci" style="flex:1;display:flex;flex-direction:column;gap:4px;align-items:stretch">
     <span class="cl" style="font-size:10px;color:#8a8278;letter-spacing:1px;font-weight:bold;text-align:center">背景颜色</span>
-    <input type="color" class="cs" id="bgCol" value="#aa4818" oninput="onBgChange(this.value)">
+    <input type="color" class="cs" id="bgCol" value="#da1100" oninput="onBgChange(this.value)">
   </div>
   <div class="ci" style="flex:1;display:flex;flex-direction:column;gap:4px;align-items:stretch">
     <span class="cl" style="font-size:10px;color:#8a8278;letter-spacing:1px;font-weight:bold;text-align:center">画笔颜色</span>
@@ -1396,8 +1396,8 @@ async function clearAll() {
     }
   } catch(e) {}
   // Always reset bg picker to default orange on page load
-  document.getElementById('bgCol').value = '#aa4818';
-  redrawCanvas('#aa4818');
+  document.getElementById('bgCol').value = '#da1100';
+  redrawCanvas('#da1100');
 })();
 </script>
 </body>
@@ -1561,7 +1561,7 @@ void routeCanvas() {
 
 void routeDrawClear() {
   noteUserActivity();
-  const String bg = server.hasArg("bg") ? server.arg("bg") : "#aa4818";
+  const String bg = server.hasArg("bg") ? server.arg("bg") : "#da1100";
   drawBgColor = hexToRgb565(bg);
   animBgColor = drawBgColor;  // keep in sync
   clearAiMode();
