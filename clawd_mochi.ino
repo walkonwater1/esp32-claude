@@ -1679,7 +1679,7 @@ void setup() {
     if (tryConnectWiFi()) {
       inSetupMode = false;
       showConnectedScreen();
-      delay(1000);
+      delay(2500);
     } else {
       inSetupMode = true;
     }
