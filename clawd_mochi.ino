@@ -228,10 +228,27 @@ int speedMs(int ms) {
   return ms;
 }
 
-uint16_t hexToRgb565(String hex) {
-  hex.replace("#", "");
-  if (hex.length() != 6) return C_WHITE;
-  long v = strtol(hex.c_str(), nullptr, 16);
+uint16_t hexToRgb565(String color) {
+  color.trim();
+  color.toLowerCase();
+  color.replace("#", "");
+
+  if (color == "black")   return C_BLACK;
+  if (color == "white")   return C_WHITE;
+  if (color == "red")     return tft.color565(255, 0, 0);
+  if (color == "green")   return tft.color565(0, 255, 0);
+  if (color == "blue")    return tft.color565(0, 0, 255);
+  if (color == "yellow")  return tft.color565(255, 255, 0);
+  if (color == "orange")  return tft.color565(255, 165, 0);
+  if (color == "purple")  return tft.color565(128, 0, 128);
+  if (color == "pink")    return tft.color565(255, 105, 180);
+  if (color == "cyan")    return tft.color565(0, 255, 255);
+  if (color == "teal")    return tft.color565(0, 128, 128);
+  if (color == "navy")    return tft.color565(0, 0, 128);
+  if (color == "gray" || color == "grey") return tft.color565(128, 128, 128);
+
+  if (color.length() != 6) return C_WHITE;
+  long v = strtol(color.c_str(), nullptr, 16);
   return tft.color565((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
 }
 
@@ -1224,7 +1241,8 @@ async function setView(v) {
 
 async function setFace(name) {
   if (isBusy) return;
-  if (!await req('/cmd?k=' + encodeURIComponent(name))) return;
+  const bg = document.getElementById('bgCol').value;
+  if (!await req('/cmd?k=' + encodeURIComponent(name) + '&bg=' + encodeURIComponent(bg))) return;
   activeView = 0;
   termOpen = false;
   canvasOpen = false;
@@ -1475,6 +1493,12 @@ void routeCmd() {
   if (!server.hasArg("k") || server.arg("k").isEmpty()) {
     server.send(400, "application/json", "{\"e\":1}"); return;
   }
+  if (server.hasArg("bg")) {
+    animBgColor = hexToRgb565(server.arg("bg"));
+  } else {
+    animBgColor = C_ORANGE;
+  }
+  drawBgColor = animBgColor;
   const String raw = server.arg("k");
   const String cmd = normalizeCommandId(raw);
   const char c = cmd[0];
