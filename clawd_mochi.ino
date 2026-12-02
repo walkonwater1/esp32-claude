@@ -125,6 +125,10 @@ bool          weatherRefreshPending = false;
 // Claude 事件到来时是否自动切回表情视图（false = 天气视图不被 Claude 事件打断）
 bool          autoClaudeView     = true;
 
+// 由外部（如 RK3588）推送的两行系统状态
+String sysLine1 = "RK3588 --";
+String sysLine2 = "no data";
+
 // ── Terminal ──────────────────────────────────────────────────
 #define TERM_COLS      15
 #define TERM_ROWS       8
@@ -889,6 +893,16 @@ bool fetchWeather() {
   return true;
 }
 
+// 底部两行系统状态（由外部推送）
+void drawSysLines() {
+  tft.setTextColor(C_MUTED);
+  tft.setTextSize(1);
+  tft.setCursor(12, 196);
+  tft.print(sysLine1);
+  tft.setCursor(12, 214);
+  tft.print(sysLine2);
+}
+
 void drawWeatherView() {
   currentView = VIEW_WEATHER;
   termMode = false;
@@ -911,6 +925,7 @@ void drawWeatherView() {
     tft.setTextSize(1);
     tft.setCursor(24, 132);
     tft.print("Check WiFi / retry");
+    drawSysLines();
     return;
   }
 
@@ -936,20 +951,8 @@ void drawWeatherView() {
   tft.setCursor((DISP_W - condw) / 2, 158);
   tft.print(cond);
 
-  // 风速
-  char wbuf[28];
-  snprintf(wbuf, sizeof(wbuf), "Wind %.1f m/s", weather.windspeed);
-  tft.setTextColor(C_MUTED);
-  tft.setTextSize(1);
-  tft.setCursor(12, 196);
-  tft.print(wbuf);
-
-  // 更新时间
-  String upd = weather.updatedAt;
-  if (upd.length() >= 16) upd = upd.substring(11, 16);
-  tft.setCursor(12, 214);
-  tft.print("Upd ");
-  tft.print(upd);
+  // 两行系统状态
+  drawSysLines();
 }
 
 // ═════════════════════════════════════════════════════════════
@@ -1935,6 +1938,15 @@ void routeWeatherCity() {
   server.send(200, "application/json", "{\"ok\":1}");
 }
 
+// /sys?l1=..&l2=.. —— 外部推送两行系统状态（如 RK3588 性能）
+void routeSys() {
+  noteUserActivity();
+  if (server.hasArg("l1")) sysLine1 = server.arg("l1");
+  if (server.hasArg("l2")) sysLine2 = server.arg("l2");
+  if (currentView == VIEW_WEATHER) drawSysLines();
+  server.send(200, "application/json", "{\"ok\":1}");
+}
+
 // Convert RGB565 back to #RRGGBB for state endpoint
 String rgb565ToHex(uint16_t c) {
   uint8_t r = ((c >> 11) & 0x1F) << 3;
@@ -2042,6 +2054,7 @@ void setup() {
   server.on("/weather",     HTTP_GET, routeWeather);
   server.on("/weather/auto", HTTP_GET, routeWeatherAuto);
   server.on("/weather/city", HTTP_GET, routeWeatherCity);
+  server.on("/sys",         HTTP_GET, routeSys);
   server.on("/state",       HTTP_GET, routeState);
   server.onNotFound(routeNotFound);
   server.begin();
