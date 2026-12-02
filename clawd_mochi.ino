@@ -2131,7 +2131,9 @@ void setup() {
   server.begin();
 
   if (!inSetupMode) {
-    drawNormalEyes();
+    // 默认启动进入天气 + 性能监测视图
+    weatherRefreshPending = true;
+    drawWeatherView();
   }
 }
 
