@@ -940,10 +940,10 @@ void drawWeatherView() {
   tft.setCursor(numRight - tw, 26);
   tft.print(tstr);
 
-  // 度数符号：画小圆圈代替 °（默认字体无此字符）
-  tft.drawCircle(numRight + 7, 32, 3, C_WHITE);
+  // 度数符号：实心小圆点代替 °（默认字体无此字符，空心圆像字母 O）
+  tft.fillCircle(numRight + 5, 31, 2, C_WHITE);
   tft.setTextSize(2);
-  tft.setCursor(numRight + 14, 30);
+  tft.setCursor(numRight + 9, 30);
   tft.print("C");
 
   // 天气状况
