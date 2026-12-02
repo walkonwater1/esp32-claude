@@ -937,10 +937,14 @@ void drawWeatherView() {
   tft.setTextColor(C_WHITE);
   tft.setTextSize(6);
   int16_t tw = tstr.length() * 36;
-  tft.setCursor(DISP_W - tw - 26, 26);
+  const int16_t numRight = DISP_W - 52;   // 数字右边界，右侧留空间给 °C
+  tft.setCursor(numRight - tw, 26);
   tft.print(tstr);
+
+  // 度数符号：画小圆圈代替 °（默认字体无此字符）
+  tft.drawCircle(numRight + 7, 32, 3, C_WHITE);
   tft.setTextSize(2);
-  tft.setCursor(DISP_W - 26, 28);
+  tft.setCursor(numRight + 14, 30);
   tft.print("C");
 
   // 天气状况
