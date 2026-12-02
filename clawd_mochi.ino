@@ -907,9 +907,12 @@ void drawCentered(const String& s, int16_t y, uint16_t col, uint8_t size) {
 }
 
 // 底部两行系统状态（由外部推送），加大字号 + 高亮色
+// 每次先清行，避免数值长度变化时旧字符残留造成重叠
 void drawSysLines() {
-  drawCentered(sysLine1, 150, C_YELLOW, 2);
-  drawCentered(sysLine2, 180, C_CYAN,   2);
+  tft.fillRect(0, 158, DISP_W, 24, C_DARKBG);
+  tft.fillRect(0, 192, DISP_W, 24, C_DARKBG);
+  drawCentered(sysLine1, 163, C_YELLOW, 2);
+  drawCentered(sysLine2, 197, C_CYAN,   2);
 }
 
 void drawWeatherView() {
@@ -922,7 +925,7 @@ void drawWeatherView() {
   // 顶部日期（YYYY-MM-DD），取自天气接口返回时间
   String dstr = "---- -- --";
   if (weather.updatedAt.length() >= 10) dstr = weather.updatedAt.substring(0, 10);
-  drawCentered(dstr, 10, C_ORANGE, 2);
+  drawCentered(dstr, 14, C_ORANGE, 2);
 
   if (!weather.valid) {
     drawCentered("Loading...", 56, C_MUTED, 2);
@@ -930,6 +933,9 @@ void drawWeatherView() {
     drawSysLines();
     return;
   }
+
+  // 天气图标（左侧）
+  drawWeatherIcon(34, 62, weather.weatherCode, C_WHITE);
 
   // 温度大字（上移居中）
   String tstr = String(weather.temperature, 1);
