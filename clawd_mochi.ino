@@ -906,18 +906,33 @@ void drawCentered(const String& s, int16_t y, uint16_t col, uint8_t size) {
   tft.print(s);
 }
 
+// 打印一行，若末尾是 C 则在 C 前画一个小圆点作为 °（TMP 55°C）
+void drawSysLineWithDegree(const String& s, int16_t x, int16_t y, uint16_t col) {
+  tft.setTextSize(2);
+  tft.setTextColor(col);
+  if (s.length() > 0 && s.charAt(s.length() - 1) == 'C') {
+    // "C" 之前的部分（如 "CPU 43%  TMP 55"）
+    const String body = s.substring(0, s.length() - 1);
+    tft.setCursor(x, y);
+    tft.print(body);
+    // 在下一个字符位置画 °，再打印 C
+    const int16_t cx = x + body.length() * 12;
+    tft.fillCircle(cx + 2, y + 3, 2, col);
+    tft.setCursor(cx + 6, y);
+    tft.print("C");
+  } else {
+    tft.setCursor(x, y);
+    tft.print(s);
+  }
+}
+
 // 底部两行系统状态（由外部推送），加大字号 + 高亮色 + 左对齐
 // 每次先清行，避免数值长度变化时旧字符残留造成重叠
 void drawSysLines() {
   tft.fillRect(0, 158, DISP_W, 24, C_DARKBG);
   tft.fillRect(0, 192, DISP_W, 24, C_DARKBG);
-  tft.setTextSize(2);
-  tft.setTextColor(C_YELLOW);
-  tft.setCursor(8, 163);
-  tft.print(sysLine1);
-  tft.setTextColor(C_CYAN);
-  tft.setCursor(8, 197);
-  tft.print(sysLine2);
+  drawSysLineWithDegree(sysLine1, 8, 163, C_YELLOW);
+  drawSysLineWithDegree(sysLine2, 8, 197, C_CYAN);
 }
 
 void drawWeatherView() {
@@ -941,14 +956,10 @@ void drawWeatherView() {
   tft.setTextColor(C_WHITE);
   tft.setTextSize(6);
   int16_t tw = tstr.length() * 36;
-  const int16_t numRight = DISP_W - 52;   // 数字右边界，右侧留空间给 °C
-  tft.setCursor(numRight - tw, 26);
+  tft.setCursor(DISP_W - tw - 26, 26);
   tft.print(tstr);
-
-  // 度数符号：实心圆代替 °（默认字体无此字符）
-  tft.fillCircle(numRight + 7, 30, 4, C_WHITE);
   tft.setTextSize(2);
-  tft.setCursor(numRight + 13, 30);
+  tft.setCursor(DISP_W - 26, 30);
   tft.print("C");
 
   // 天气状况
