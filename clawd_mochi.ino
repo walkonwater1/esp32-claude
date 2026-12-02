@@ -960,8 +960,8 @@ void drawWeatherView() {
   tft.setCursor(numRight - tw, 26);
   tft.print(tstr);
 
-  // °：实心圆
-  tft.fillCircle(numRight + 7, 30, 4, C_WHITE);
+  // °：空心圆
+  tft.drawCircle(numRight + 7, 30, 4, C_WHITE);
   tft.setTextSize(2);
   tft.setCursor(numRight + 13, 30);
   tft.print("C");
