@@ -102,6 +102,8 @@ const unsigned long SCREEN_IDLE_TIMEOUT_MS = 60UL * 60UL * 1000UL;
 uint16_t animBgColor  = 0;   // background for eye/logo animations
 uint16_t drawBgColor  = 0;   // background for canvas
 
+void drawWeatherAiStatus();  // forward declaration
+
 // ── Weather ───────────────────────────────────────────────────
 // 默认坐标：上海。可通过 /weather/city?lat=..&lon=..&name=.. 修改并持久化。
 float  weatherLat  = 31.2304f;
@@ -649,8 +651,11 @@ void startAiMode(uint8_t mode) {
   aiFrameIndex = 0;
   aiLastFrameAt = millis();
   aiLastStateAt = aiLastFrameAt;
-  // 用户选择"天气不被 Claude 打断"时，只记录状态，不切屏
-  if (!autoClaudeView && currentView == VIEW_WEATHER) return;
+  // 用户选择"天气不被 Claude 打断"时，记录状态并在天气视图显示，不切屏
+  if (!autoClaudeView && currentView == VIEW_WEATHER) {
+    drawWeatherAiStatus();
+    return;
+  }
   currentView = VIEW_EYES_NORMAL;
   termMode = false;
   drawAiModeStatic(mode);
@@ -926,6 +931,25 @@ void drawSysLineWithDegree(const String& s, int16_t x, int16_t y, uint16_t col) 
   }
 }
 
+// 天气视图中部显示当前 Claude 状态（CLEAR 与性能行之间）
+// 清掉旧状态再画，aiMode 为 NONE 时只清空
+void drawWeatherAiStatus() {
+  const int16_t y = 122;
+  tft.fillRect(0, y - 2, DISP_W, 22, C_DARKBG);
+  if (aiMode == AI_MODE_NONE) return;
+
+  const char* label = "";
+  switch (aiMode) {
+    case AI_MODE_SESSION_START: label = "> START";      break;
+    case AI_MODE_THINKING:      label = "> THINKING";   break;
+    case AI_MODE_WAIT_AUTH:     label = "> WAIT AUTH";  break;
+    case AI_MODE_EXECUTING:     label = "> EXECUTING";  break;
+    case AI_MODE_DONE:          label = "> DONE";       break;
+    default: return;
+  }
+  drawCentered(String(label), y, C_ORANGE, 2);
+}
+
 // 底部两行系统状态（由外部推送），加大字号 + 高亮色 + 左对齐
 // 每次先清行，避免数值长度变化时旧字符残留造成重叠
 void drawSysLines() {
@@ -973,6 +997,9 @@ void drawWeatherView() {
   tft.setTextSize(2);
   tft.setCursor((DISP_W - condw) / 2, 92);
   tft.print(cond);
+
+  // Claude 状态（CLEAR 与性能行之间）
+  drawWeatherAiStatus();
 
   // 两行系统状态
   drawSysLines();
@@ -2137,5 +2164,12 @@ void loop() {
         drawAiFrame(aiMode, aiFrameIndex);
       }
     }
+  }
+
+  // 天气视图下的 Claude 状态：10 分钟超时自动清除
+  if (currentView == VIEW_WEATHER && aiMode != AI_MODE_NONE && !busy &&
+      now - aiLastStateAt >= AI_MODE_IDLE_TIMEOUT_MS) {
+    clearAiMode();
+    drawWeatherAiStatus();
   }
 }
