@@ -951,15 +951,19 @@ void drawWeatherView() {
   // 天气图标（左侧）
   drawWeatherIcon(34, 52, weather.weatherCode, C_WHITE);
 
-  // 温度大字（上移居中）
+  // 温度大字（上移居中）+ °C
   String tstr = String(weather.temperature, 1);
   tft.setTextColor(C_WHITE);
   tft.setTextSize(6);
   int16_t tw = tstr.length() * 36;
-  tft.setCursor(DISP_W - tw - 26, 26);
+  const int16_t numRight = DISP_W - 52;   // 数字右边界，右侧留空间给 °C
+  tft.setCursor(numRight - tw, 26);
   tft.print(tstr);
+
+  // °：实心圆
+  tft.fillCircle(numRight + 7, 30, 4, C_WHITE);
   tft.setTextSize(2);
-  tft.setCursor(DISP_W - 26, 30);
+  tft.setCursor(numRight + 13, 30);
   tft.print("C");
 
   // 天气状况
