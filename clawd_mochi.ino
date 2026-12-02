@@ -24,6 +24,9 @@
 #include <esp_wifi.h>
 #include <Preferences.h>
 #include <WebServer.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
 
 // ── Pins ──────────────────────────────────────────────────────
 #define TFT_CS  4
@@ -74,6 +77,7 @@ uint16_t C_ORANGE, C_DARKBG, C_MUTED, C_GREEN;
 #define VIEW_EYES_SQUISH 1
 #define VIEW_CODE        2
 #define VIEW_DRAW        3
+#define VIEW_WEATHER     4
 
 #define AI_MODE_NONE          0
 #define AI_MODE_SESSION_START 1
@@ -97,6 +101,29 @@ const unsigned long SCREEN_IDLE_TIMEOUT_MS = 60UL * 60UL * 1000UL;
 
 uint16_t animBgColor  = 0;   // background for eye/logo animations
 uint16_t drawBgColor  = 0;   // background for canvas
+
+// ── Weather ───────────────────────────────────────────────────
+// 默认坐标：上海。可通过 /weather/city?lat=..&lon=..&name=.. 修改并持久化。
+float  weatherLat  = 31.2304f;
+float  weatherLon  = 121.4737f;
+String weatherCity = "Shanghai";
+const unsigned long WEATHER_REFRESH_MS = 15UL * 60UL * 1000UL;
+const unsigned long WEATHER_RETRY_MS   = 60UL * 1000UL;
+
+struct WeatherData {
+  bool   valid      = false;
+  float  temperature = NAN;
+  float  windspeed   = NAN;
+  int    weatherCode = -1;
+  String updatedAt   = "--";
+  String error       = "";
+};
+WeatherData weather;
+unsigned long lastWeatherFetchAt = 0;
+bool          weatherFetching      = false;
+bool          weatherRefreshPending = false;
+// Claude 事件到来时是否自动切回表情视图（false = 天气视图不被 Claude 事件打断）
+bool          autoClaudeView     = true;
 
 // ── Terminal ──────────────────────────────────────────────────
 #define TERM_COLS      15
@@ -616,6 +643,8 @@ void startAiMode(uint8_t mode) {
   aiFrameIndex = 0;
   aiLastFrameAt = millis();
   aiLastStateAt = aiLastFrameAt;
+  // 用户选择"天气不被 Claude 打断"时，只记录状态，不切屏
+  if (!autoClaudeView && currentView == VIEW_WEATHER) return;
   currentView = VIEW_EYES_NORMAL;
   termMode = false;
   drawAiModeStatic(mode);
@@ -739,6 +768,188 @@ void termAddChar(char c) {
     termCol++;
     termDrawLastChar();
   }
+}
+
+// ═════════════════════════════════════════════════════════════
+//  WEATHER
+// ═════════════════════════════════════════════════════════════
+
+// WMO 天气码 -> 简短文字
+const char* weatherText(int code) {
+  if (code == 0) return "CLEAR";
+  if (code == 1 || code == 2) return "PARTLY";
+  if (code == 3) return "CLOUDY";
+  if (code == 45 || code == 48) return "FOG";
+  if (code >= 51 && code <= 57) return "DRIZZLE";
+  if (code >= 61 && code <= 67) return "RAIN";
+  if (code >= 71 && code <= 77) return "SNOW";
+  if (code >= 80 && code <= 82) return "SHOWERS";
+  if (code >= 85 && code <= 86) return "SNOW";
+  if (code >= 95) return "STORM";
+  return "WEATHER";
+}
+
+// 极简天气图标：太阳、云、雨/雪、雷电
+void drawWeatherIcon(int16_t cx, int16_t cy, int code, uint16_t col) {
+  const bool rain  = (code >= 51 && code <= 67) || (code >= 80 && code <= 82) || (code >= 95);
+  const bool snow  = (code >= 71 && code <= 77) || (code >= 85 && code <= 86);
+  const bool storm = (code >= 95);
+  const bool cloud = (code >= 1 && code <= 48) || rain || snow || storm;
+  const bool sun   = (code == 0 || code == 1);
+
+  if (sun) {
+    const int16_t sx = cx + (cloud ? 8 : 0), sy = cy - (cloud ? 10 : 0);
+    tft.fillCircle(sx, sy, 15, C_ORANGE);
+    for (int8_t i = 0; i < 8; i++) {
+      float a = i * (PI / 4.0f);
+      tft.drawLine(sx + cosf(a) * 20, sy + sinf(a) * 20,
+                   sx + cosf(a) * 26, sy + sinf(a) * 26, C_ORANGE);
+    }
+  }
+  if (cloud) {
+    const int16_t by = cy + (sun ? 10 : 0);
+    tft.fillCircle(cx - 12, by + 2, 12, col);
+    tft.fillCircle(cx + 4,  by - 2, 16, col);
+    tft.fillCircle(cx + 20, by + 2, 12, col);
+    tft.fillRect(cx - 12, by + 2, 32, 12, col);
+  }
+  if (rain) {
+    const int16_t ry = cy + (cloud ? 26 : 8);
+    for (int8_t i = 0; i < 3; i++) {
+      int16_t x = cx - 10 + i * 12;
+      tft.drawLine(x, ry, x - 4, ry + 12, C_GREEN);
+    }
+  }
+  if (snow) {
+    const int16_t sy2 = cy + (cloud ? 30 : 12);
+    for (int8_t i = 0; i < 3; i++) {
+      int16_t x = cx - 10 + i * 12;
+      tft.drawLine(x - 4, sy2, x + 4, sy2, C_WHITE);
+      tft.drawLine(x, sy2 - 4, x, sy2 + 4, C_WHITE);
+    }
+  }
+  if (storm) {
+    const int16_t sy3 = cy + (cloud ? 26 : 8);
+    tft.drawLine(cx,      sy3,      cx - 6, sy3 + 10, C_ORANGE);
+    tft.drawLine(cx - 6,  sy3 + 10, cx + 2, sy3 + 10, C_ORANGE);
+    tft.drawLine(cx + 2,  sy3 + 10, cx - 4, sy3 + 22, C_ORANGE);
+  }
+}
+
+// 拉取 Open-Meteo 当前天气（免 API Key）。阻塞，最长 ~5 秒。
+bool fetchWeather() {
+  if (WiFi.status() != WL_CONNECTED) {
+    weather.valid = false;
+    weather.error = "wifi offline";
+    return false;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();   // 跳过证书校验，节省 RAM 与 Flash
+
+  HTTPClient http;
+  String url = "https://api.open-meteo.com/v1/forecast?latitude=";
+  url += String(weatherLat, 4);
+  url += "&longitude=";
+  url += String(weatherLon, 4);
+  url += "&current_weather=true&timezone=Asia%2FShanghai";
+
+  if (!http.begin(client, url)) {
+    weather.valid = false;
+    weather.error = "http begin";
+    return false;
+  }
+  http.setTimeout(5000);
+
+  const int status = http.GET();
+  if (status != HTTP_CODE_OK) {
+    weather.valid = false;
+    weather.error = "http " + String(status);
+    http.end();
+    return false;
+  }
+
+  const String payload = http.getString();
+  http.end();
+
+  JsonDocument doc;
+  if (deserializeJson(doc, payload)) {
+    weather.valid = false;
+    weather.error = "json";
+    return false;
+  }
+
+  JsonObject cur = doc["current_weather"];
+  weather.temperature = cur["temperature"] | NAN;
+  weather.windspeed   = cur["windspeed"] | NAN;
+  weather.weatherCode = cur["weathercode"] | -1;
+  weather.updatedAt   = cur["time"] | "--";
+  weather.valid       = true;
+  weather.error       = "";
+  return true;
+}
+
+void drawWeatherView() {
+  currentView = VIEW_WEATHER;
+  termMode = false;
+
+  tft.fillScreen(C_DARKBG);
+  tft.fillRect(0, 0, DISP_W, 4, C_ORANGE);
+
+  // 城市名
+  tft.setTextColor(C_ORANGE);
+  tft.setTextSize(2);
+  int16_t cw = weatherCity.length() * 12;
+  tft.setCursor(cw < DISP_W ? (DISP_W - cw) / 2 : 0, 14);
+  tft.print(weatherCity);
+
+  if (!weather.valid) {
+    tft.setTextColor(C_MUTED);
+    tft.setTextSize(2);
+    tft.setCursor(24, 96);
+    tft.print(weather.error.length() ? weather.error : "Loading...");
+    tft.setTextSize(1);
+    tft.setCursor(24, 132);
+    tft.print("Check WiFi / retry");
+    return;
+  }
+
+  // 图标
+  drawWeatherIcon(56, 104, weather.weatherCode, C_WHITE);
+
+  // 温度大字
+  String tstr = String(weather.temperature, 1);
+  tft.setTextColor(C_WHITE);
+  tft.setTextSize(6);
+  int16_t tw = tstr.length() * 36;
+  tft.setCursor(DISP_W - tw - 26, 76);
+  tft.print(tstr);
+  tft.setTextSize(2);
+  tft.setCursor(DISP_W - 26, 78);
+  tft.print("C");
+
+  // 天气状况
+  const char* cond = weatherText(weather.weatherCode);
+  int16_t condw = strlen(cond) * 12;
+  tft.setTextColor(C_GREEN);
+  tft.setTextSize(2);
+  tft.setCursor((DISP_W - condw) / 2, 158);
+  tft.print(cond);
+
+  // 风速
+  char wbuf[28];
+  snprintf(wbuf, sizeof(wbuf), "Wind %.1f m/s", weather.windspeed);
+  tft.setTextColor(C_MUTED);
+  tft.setTextSize(1);
+  tft.setCursor(12, 196);
+  tft.print(wbuf);
+
+  // 更新时间
+  String upd = weather.updatedAt;
+  if (upd.length() >= 16) upd = upd.substring(11, 16);
+  tft.setCursor(12, 214);
+  tft.print("Upd ");
+  tft.print(upd);
 }
 
 // ═════════════════════════════════════════════════════════════
@@ -1072,6 +1283,16 @@ canvas{width:100%;border-radius:8px;border:1.5px solid #38343a;
     <span class="nm">画板</span>
     <span class="ht">在屏幕上绘制</span>
   </button>
+  <button class="vbtn" data-v="4" onclick="setView(4)">
+    <span class="ic">&#9728;</span>
+    <span class="nm">天气</span>
+    <span class="ht">温度 / 天气</span>
+  </button>
+</div>
+
+<div class="sec">// Claude 联动</div>
+<div class="ctrl">
+  <button class="cbtn on" id="autoBtn" onclick="toggleAuto()">Claude 事件切回表情</button>
 </div>
 
 <div class="sec">// AI 表情</div>
@@ -1219,7 +1440,8 @@ async function setView(v) {
   if (isBusy || termOpen || canvasOpen) return;
   if (v === 3) { toggleCanvas(); return; }  // canvas button in grid
   const keys = ['w','s','d'];
-  if (!await req('/cmd?k=' + keys[v])) return;
+  const cmd = (v === 4) ? 'weather' : keys[v];
+  if (!await req('/cmd?k=' + cmd)) return;
   activeView = v;
   document.querySelectorAll('.vbtn').forEach(b =>
     b.classList.toggle('active', parseInt(b.dataset.v) === v));
@@ -1271,6 +1493,16 @@ async function toggleBL() {
   b.textContent = blOn ? '\u2600 屏幕开启' : '\u25cb 屏幕关闭';
   b.classList.toggle('on', blOn);
   b.classList.toggle('dim', !blOn);
+}
+
+// Claude 事件是否切回表情（true）还是保持天气（false）
+let autoClaude = true;
+async function toggleAuto() {
+  autoClaude = !autoClaude;
+  await req('/weather/auto?on=' + (autoClaude ? 1 : 0));
+  const b = document.getElementById('autoBtn');
+  b.textContent = autoClaude ? 'Claude 事件切回表情' : '天气不被 Claude 打断';
+  b.classList.toggle('on', autoClaude);
 }
 
 function openWifiPage() {
@@ -1411,6 +1643,13 @@ async function clearAll() {
       b.textContent = '\u25cb 屏幕关闭';
       b.classList.remove('on'); b.classList.add('dim');
     }
+    // Sync auto-claude switch
+    if (j.auto_claude === false) {
+      autoClaude = false;
+      const ab = document.getElementById('autoBtn');
+      ab.textContent = '天气不被 Claude 打断';
+      ab.classList.remove('on');
+    }
   } catch(e) {}
   // Always reset bg picker to default orange on page load
   document.getElementById('bgCol').value = '#da1100';
@@ -1530,6 +1769,13 @@ void routeCmd() {
   else if (cmd == "ai_wait_auth") startAiMode(AI_MODE_WAIT_AUTH);
   else if (cmd == "ai_executing") startAiMode(AI_MODE_EXECUTING);
   else if (cmd == "ai_done") startAiMode(AI_MODE_DONE);
+  else if (cmd == "weather") {
+    clearAiMode();
+    drawWeatherView();
+    if (!weather.valid || millis() - lastWeatherFetchAt > 5UL * 60UL * 1000UL) {
+      weatherRefreshPending = true;
+    }
+  }
   else {
     server.send(404, "application/json", "{\"ok\":0,\"error\":\"unknown command\"}");
     return;
@@ -1571,6 +1817,7 @@ void routeRedraw() {
     case VIEW_EYES_SQUISH: drawSquishEyes(); break;
     case VIEW_CODE:        drawCodeView();   break;
     case VIEW_DRAW:        tft.fillScreen(drawBgColor); break;
+    case VIEW_WEATHER:     drawWeatherView(); break;
   }
   server.send(200, "application/json", "{\"ok\":1}");
 }
@@ -1634,6 +1881,60 @@ void routeBacklight() {
   server.send(200, "application/json", "{\"ok\":1}");
 }
 
+// ── Weather 配置持久化 ────────────────────────────────────────
+void loadWeatherConfig() {
+  preferences.begin("clawd", true);
+  weatherLat     = preferences.getFloat("wlat", 31.2304f);
+  weatherLon     = preferences.getFloat("wlon", 121.4737f);
+  weatherCity    = preferences.getString("wcity", "Shanghai");
+  autoClaudeView = preferences.getBool("autocv", true);
+  preferences.end();
+}
+
+void saveWeatherConfig() {
+  preferences.begin("clawd", false);
+  preferences.putFloat("wlat", weatherLat);
+  preferences.putFloat("wlon", weatherLon);
+  preferences.putString("wcity", weatherCity);
+  preferences.putBool("autocv", autoClaudeView);
+  preferences.end();
+}
+
+// /weather —— 切到天气视图并触发刷新
+void routeWeather() {
+  noteUserActivity();
+  clearAiMode();
+  drawWeatherView();
+  weatherRefreshPending = true;
+  server.send(200, "application/json", "{\"ok\":1}");
+}
+
+// /weather/auto?on=0|1 —— 是否允许 Claude 事件打断天气视图
+void routeWeatherAuto() {
+  noteUserActivity();
+  if (server.hasArg("on")) {
+    autoClaudeView = (server.arg("on") == "1");
+    saveWeatherConfig();
+  }
+  server.send(200, "application/json", String("{\"ok\":1,\"auto\":") +
+              (autoClaudeView ? "true" : "false") + "}");
+}
+
+// /weather/city?lat=..&lon=..&name=.. —— 设置城市坐标并持久化
+void routeWeatherCity() {
+  noteUserActivity();
+  if (server.hasArg("lat")) weatherLat = server.arg("lat").toFloat();
+  if (server.hasArg("lon")) weatherLon = server.arg("lon").toFloat();
+  if (server.hasArg("name") && !server.arg("name").isEmpty()) {
+    weatherCity = server.arg("name");
+  }
+  saveWeatherConfig();
+  weather.valid = false;
+  weatherRefreshPending = true;
+  if (currentView == VIEW_WEATHER) drawWeatherView();
+  server.send(200, "application/json", "{\"ok\":1}");
+}
+
 // Convert RGB565 back to #RRGGBB for state endpoint
 String rgb565ToHex(uint16_t c) {
   uint8_t r = ((c >> 11) & 0x1F) << 3;
@@ -1646,12 +1947,15 @@ String rgb565ToHex(uint16_t c) {
 
 void routeState() {
   String j = "{\"view\":"; j += currentView;
-  j += ",\"busy\":";   j += busy        ? "true" : "false";
+  j += ",\"busy\":";   j += (busy || weatherFetching) ? "true" : "false";
   j += ",\"term\":";   j += termMode    ? "true" : "false";
   j += ",\"bl\":";     j += backlightOn ? "true" : "false";
   j += ",\"speed\":";  j += animSpeed;
   j += ",\"setup\":";  j += inSetupMode ? "true" : "false";
   j += ",\"ai_mode\":"; j += aiMode;
+  j += ",\"auto_claude\":"; j += autoClaudeView ? "true" : "false";
+  j += ",\"weather_valid\":"; j += weather.valid ? "true" : "false";
+  j += ",\"weather_city\":\""; j += weatherCity; j += "\"";
   j += ",\"ai_mode_name\":\"";
   switch (aiMode) {
     case AI_MODE_SESSION_START: j += "ai_session_start"; break;
@@ -1696,6 +2000,7 @@ void setup() {
   // ── Logo shown once at startup ─────────────────────────────
   animLogoReveal();
 
+  loadWeatherConfig();
   const bool hasConfig = loadConfig();
   if (hasConfig) {
     showConnectingScreen();
@@ -1734,6 +2039,9 @@ void setup() {
   server.on("/draw/clear",  HTTP_GET, routeDrawClear);
   server.on("/draw/stroke", HTTP_GET, routeDrawStroke);
   server.on("/backlight",   HTTP_GET, routeBacklight);
+  server.on("/weather",     HTTP_GET, routeWeather);
+  server.on("/weather/auto", HTTP_GET, routeWeatherAuto);
+  server.on("/weather/city", HTTP_GET, routeWeatherCity);
   server.on("/state",       HTTP_GET, routeState);
   server.onNotFound(routeNotFound);
   server.begin();
@@ -1759,6 +2067,24 @@ void loop() {
   const unsigned long now = millis();
   if (backlightOn && now - lastUserActivityAt >= SCREEN_IDLE_TIMEOUT_MS) {
     setBacklight(false);
+  }
+
+  // 天气：按需 / 定时刷新（阻塞最长 ~5s，期间 /state 返回 busy）
+  if (!weatherFetching && WiFi.status() == WL_CONNECTED) {
+    bool needFetch = weatherRefreshPending;
+    if (!weather.valid) {
+      if (lastWeatherFetchAt == 0 || now - lastWeatherFetchAt >= WEATHER_RETRY_MS) needFetch = true;
+    } else if (now - lastWeatherFetchAt >= WEATHER_REFRESH_MS) {
+      needFetch = true;
+    }
+    if (needFetch) {
+      weatherRefreshPending = false;
+      weatherFetching = true;
+      fetchWeather();
+      weatherFetching = false;
+      lastWeatherFetchAt = millis();
+      if (currentView == VIEW_WEATHER) drawWeatherView();
+    }
   }
 
   if (currentView == VIEW_EYES_NORMAL && aiMode != AI_MODE_NONE && !busy) {
