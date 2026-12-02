@@ -68,7 +68,7 @@ uint8_t scanCount = 0;
 #define EYE_OY  40    // vertical offset upward (subtracted from centre)
 
 // ── Colours ───────────────────────────────────────────────────
-uint16_t C_ORANGE, C_DARKBG, C_MUTED, C_GREEN;
+uint16_t C_ORANGE, C_DARKBG, C_MUTED, C_GREEN, C_YELLOW, C_CYAN;
 #define C_WHITE ST77XX_WHITE
 #define C_BLACK ST77XX_BLACK
 
@@ -407,6 +407,8 @@ void initColours() {
   C_DARKBG = tft.color565(10,  12,  16);
   C_MUTED  = tft.color565(90,  88,  86);
   C_GREEN  = tft.color565(80, 220, 130);
+  C_YELLOW = tft.color565(255, 210, 50);
+  C_CYAN   = tft.color565(90, 225, 240);
   animBgColor = C_ORANGE;
   drawBgColor = C_ORANGE;
 }
@@ -893,14 +895,21 @@ bool fetchWeather() {
   return true;
 }
 
-// 底部两行系统状态（由外部推送）
+// 居中打印一行文字（size 2，12px/字符）
+void drawCentered(const String& s, int16_t y, uint16_t col, uint8_t size) {
+  const int16_t cw = size * 6;
+  int16_t x = (DISP_W - (int16_t)s.length() * cw) / 2;
+  if (x < 0) x = 0;
+  tft.setTextColor(col);
+  tft.setTextSize(size);
+  tft.setCursor(x, y);
+  tft.print(s);
+}
+
+// 底部两行系统状态（由外部推送），加大字号 + 高亮色
 void drawSysLines() {
-  tft.setTextColor(C_MUTED);
-  tft.setTextSize(1);
-  tft.setCursor(12, 196);
-  tft.print(sysLine1);
-  tft.setCursor(12, 214);
-  tft.print(sysLine2);
+  drawCentered(sysLine1, 150, C_YELLOW, 2);
+  drawCentered(sysLine2, 180, C_CYAN,   2);
 }
 
 void drawWeatherView() {
@@ -910,37 +919,27 @@ void drawWeatherView() {
   tft.fillScreen(C_DARKBG);
   tft.fillRect(0, 0, DISP_W, 4, C_ORANGE);
 
-  // 城市名
-  tft.setTextColor(C_ORANGE);
-  tft.setTextSize(2);
-  int16_t cw = weatherCity.length() * 12;
-  tft.setCursor(cw < DISP_W ? (DISP_W - cw) / 2 : 0, 14);
-  tft.print(weatherCity);
+  // 顶部日期（YYYY-MM-DD），取自天气接口返回时间
+  String dstr = "---- -- --";
+  if (weather.updatedAt.length() >= 10) dstr = weather.updatedAt.substring(0, 10);
+  drawCentered(dstr, 10, C_ORANGE, 2);
 
   if (!weather.valid) {
-    tft.setTextColor(C_MUTED);
-    tft.setTextSize(2);
-    tft.setCursor(24, 96);
-    tft.print(weather.error.length() ? weather.error : "Loading...");
-    tft.setTextSize(1);
-    tft.setCursor(24, 132);
-    tft.print("Check WiFi / retry");
+    drawCentered("Loading...", 56, C_MUTED, 2);
+    drawCentered("Check WiFi", 86, C_MUTED, 1);
     drawSysLines();
     return;
   }
 
-  // 图标
-  drawWeatherIcon(56, 104, weather.weatherCode, C_WHITE);
-
-  // 温度大字
+  // 温度大字（上移居中）
   String tstr = String(weather.temperature, 1);
   tft.setTextColor(C_WHITE);
   tft.setTextSize(6);
   int16_t tw = tstr.length() * 36;
-  tft.setCursor(DISP_W - tw - 26, 76);
+  tft.setCursor(DISP_W - tw - 26, 38);
   tft.print(tstr);
   tft.setTextSize(2);
-  tft.setCursor(DISP_W - 26, 78);
+  tft.setCursor(DISP_W - 26, 40);
   tft.print("C");
 
   // 天气状况
@@ -948,7 +947,7 @@ void drawWeatherView() {
   int16_t condw = strlen(cond) * 12;
   tft.setTextColor(C_GREEN);
   tft.setTextSize(2);
-  tft.setCursor((DISP_W - condw) / 2, 158);
+  tft.setCursor((DISP_W - condw) / 2, 104);
   tft.print(cond);
 
   // 两行系统状态
