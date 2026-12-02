@@ -931,6 +931,20 @@ void drawSysLineWithDegree(const String& s, int16_t x, int16_t y, uint16_t col) 
   }
 }
 
+// ── 迷你 Clawd 螃蟹（复用 LOGO_TRIS 矢量，缩到 ~24px）──
+void drawMiniClawd(int16_t cx, int16_t cy, uint16_t col) {
+  const float sc = 0.13f;   // 原 logo 约 180px -> ~24px
+  for (uint16_t i = 0; i < LOGO_TRI_COUNT; i++) {
+    int16_t x1 = (int16_t)((pgm_read_word(&LOGO_TRIS[i][0]) - LOGO_CX) * sc) + cx;
+    int16_t y1 = (int16_t)((pgm_read_word(&LOGO_TRIS[i][1]) - LOGO_CY) * sc) + cy;
+    int16_t x2 = (int16_t)((pgm_read_word(&LOGO_TRIS[i][2]) - LOGO_CX) * sc) + cx;
+    int16_t y2 = (int16_t)((pgm_read_word(&LOGO_TRIS[i][3]) - LOGO_CY) * sc) + cy;
+    int16_t x3 = (int16_t)((pgm_read_word(&LOGO_TRIS[i][4]) - LOGO_CX) * sc) + cx;
+    int16_t y3 = (int16_t)((pgm_read_word(&LOGO_TRIS[i][5]) - LOGO_CY) * sc) + cy;
+    tft.fillTriangle(x1, y1, x2, y2, x3, y3, col);
+  }
+}
+
 // 天气视图中部显示当前 Claude 状态（CLEAR 与性能行之间）
 // 清掉旧状态再画，aiMode 为 NONE 时只清空
 void drawWeatherAiStatus() {
@@ -940,14 +954,21 @@ void drawWeatherAiStatus() {
 
   const char* label = "";
   switch (aiMode) {
-    case AI_MODE_SESSION_START: label = "> START";      break;
-    case AI_MODE_THINKING:      label = "> THINKING";   break;
-    case AI_MODE_WAIT_AUTH:     label = "> WAIT AUTH";  break;
-    case AI_MODE_EXECUTING:     label = "> EXECUTING";  break;
-    case AI_MODE_DONE:          label = "> DONE";       break;
+    case AI_MODE_SESSION_START: label = "START";      break;
+    case AI_MODE_THINKING:      label = "THINKING";   break;
+    case AI_MODE_WAIT_AUTH:     label = "WAIT AUTH";  break;
+    case AI_MODE_EXECUTING:     label = "EXECUTING";  break;
+    case AI_MODE_DONE:          label = "DONE";       break;
     default: return;
   }
-  drawCentered(String(label), y, C_ORANGE, 2);
+
+  // 迷你螃蟹 + 状态文字，整体居中
+  const int16_t labelW = strlen(label) * 12;
+  const int16_t groupW = labelW + 34;
+  const int16_t gx = (DISP_W - groupW) / 2;
+  drawMiniClawd(gx + 13, y + 10, C_ORANGE);
+  tft.setTextColor(C_ORANGE); tft.setTextSize(2);
+  tft.setCursor(gx + 34, y); tft.print(label);
 }
 
 // 底部两行系统状态（由外部推送），加大字号 + 高亮色 + 左对齐
