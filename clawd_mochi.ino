@@ -931,8 +931,8 @@ void drawSysLineWithDegree(const String& s, int16_t x, int16_t y, uint16_t col) 
 void drawSysLines() {
   tft.fillRect(0, 158, DISP_W, 24, C_DARKBG);
   tft.fillRect(0, 192, DISP_W, 24, C_DARKBG);
-  drawSysLineWithDegree(sysLine1, 8, 163, C_YELLOW);
-  drawSysLineWithDegree(sysLine2, 8, 197, C_CYAN);
+  drawSysLineWithDegree(sysLine1, 24, 163, C_YELLOW);
+  drawSysLineWithDegree(sysLine2, 24, 197, C_CYAN);
 }
 
 void drawWeatherView() {
