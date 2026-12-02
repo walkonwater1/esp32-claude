@@ -906,13 +906,18 @@ void drawCentered(const String& s, int16_t y, uint16_t col, uint8_t size) {
   tft.print(s);
 }
 
-// 底部两行系统状态（由外部推送），加大字号 + 高亮色
+// 底部两行系统状态（由外部推送），加大字号 + 高亮色 + 左对齐
 // 每次先清行，避免数值长度变化时旧字符残留造成重叠
 void drawSysLines() {
   tft.fillRect(0, 158, DISP_W, 24, C_DARKBG);
   tft.fillRect(0, 192, DISP_W, 24, C_DARKBG);
-  drawCentered(sysLine1, 163, C_YELLOW, 2);
-  drawCentered(sysLine2, 197, C_CYAN,   2);
+  tft.setTextSize(2);
+  tft.setTextColor(C_YELLOW);
+  tft.setCursor(8, 163);
+  tft.print(sysLine1);
+  tft.setTextColor(C_CYAN);
+  tft.setCursor(8, 197);
+  tft.print(sysLine2);
 }
 
 void drawWeatherView() {
@@ -940,10 +945,10 @@ void drawWeatherView() {
   tft.setCursor(numRight - tw, 26);
   tft.print(tstr);
 
-  // 度数符号：实心小圆点代替 °（默认字体无此字符，空心圆像字母 O）
-  tft.fillCircle(numRight + 5, 31, 2, C_WHITE);
+  // 度数符号：实心圆代替 °（默认字体无此字符）
+  tft.fillCircle(numRight + 7, 30, 4, C_WHITE);
   tft.setTextSize(2);
-  tft.setCursor(numRight + 9, 30);
+  tft.setCursor(numRight + 13, 30);
   tft.print("C");
 
   // 天气状况
