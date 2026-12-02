@@ -920,7 +920,6 @@ void drawWeatherView() {
   termMode = false;
 
   tft.fillScreen(C_DARKBG);
-  tft.fillRect(0, 0, DISP_W, 4, C_ORANGE);
 
   if (!weather.valid) {
     drawCentered("Loading...", 56, C_MUTED, 2);
