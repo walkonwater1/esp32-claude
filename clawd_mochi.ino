@@ -922,11 +922,6 @@ void drawWeatherView() {
   tft.fillScreen(C_DARKBG);
   tft.fillRect(0, 0, DISP_W, 4, C_ORANGE);
 
-  // 顶部日期（YYYY-MM-DD），取自天气接口返回时间
-  String dstr = "---- -- --";
-  if (weather.updatedAt.length() >= 10) dstr = weather.updatedAt.substring(0, 10);
-  drawCentered(dstr, 14, C_ORANGE, 2);
-
   if (!weather.valid) {
     drawCentered("Loading...", 56, C_MUTED, 2);
     drawCentered("Check WiFi", 86, C_MUTED, 1);
@@ -935,17 +930,17 @@ void drawWeatherView() {
   }
 
   // 天气图标（左侧）
-  drawWeatherIcon(34, 62, weather.weatherCode, C_WHITE);
+  drawWeatherIcon(34, 52, weather.weatherCode, C_WHITE);
 
   // 温度大字（上移居中）
   String tstr = String(weather.temperature, 1);
   tft.setTextColor(C_WHITE);
   tft.setTextSize(6);
   int16_t tw = tstr.length() * 36;
-  tft.setCursor(DISP_W - tw - 26, 38);
+  tft.setCursor(DISP_W - tw - 26, 26);
   tft.print(tstr);
   tft.setTextSize(2);
-  tft.setCursor(DISP_W - 26, 40);
+  tft.setCursor(DISP_W - 26, 28);
   tft.print("C");
 
   // 天气状况
@@ -953,7 +948,7 @@ void drawWeatherView() {
   int16_t condw = strlen(cond) * 12;
   tft.setTextColor(C_GREEN);
   tft.setTextSize(2);
-  tft.setCursor((DISP_W - condw) / 2, 104);
+  tft.setCursor((DISP_W - condw) / 2, 92);
   tft.print(cond);
 
   // 两行系统状态
